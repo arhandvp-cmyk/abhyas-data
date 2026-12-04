@@ -276,7 +276,7 @@ async function upstoxChain(sym, wantIso, env) {
     if (!o) return null;
     const md = o.market_data || {}, g = o.option_greeks || {};
     const ltp = md.ltp ?? 0, cl = md.close_price;
-    return { ltp, oi: md.oi ?? 0, ch: (md.oi ?? 0) - (md.prev_oi ?? 0), iv: g.iv, pc: cl ? (ltp / cl - 1) * 100 : 0 };
+    return { ik: o.instrument_key, ltp, oi: md.oi ?? 0, ch: (md.oi ?? 0) - (md.prev_oi ?? 0), iv: g.iv, pc: cl ? (ltp / cl - 1) * 100 : 0 };
   };
   const rows = data.map((d) => ({ k: d.strike_price, c: side(d.call_options), p: side(d.put_options) })).sort((a, b) => a.k - b.k);
   return { src: "upstox", spot: data[0].underlying_spot_price, expiries, exp, rows };
@@ -293,15 +293,30 @@ async function options(url, ctx, env) {
 
   const tried = [];
   let res = null;
-  if (sym !== "SENSEX") {                       // SENSEX is a BSE index: not on NSE
-    try { res = await nseChain(sym, want, ctx); } catch (e) { tried.push(String(e.message || e)); }
-  }
-  if (!res && env && env.UPSTOX_TOKEN && UPX_KEYS[sym]) {
+  if (env && env.UPSTOX_TOKEN && UPX_KEYS[sym]) {   // Upstox first (NSE blocks Cloudflare)
     try { res = await upstoxChain(sym, want, env); } catch (e) { tried.push(String(e.message || e)); }
+  }
+  if (!res && sym !== "SENSEX") {                   // SENSEX is a BSE index: not on NSE
+    try { res = await nseChain(sym, want, ctx); } catch (e) { tried.push(String(e.message || e)); }
   }
   if (!res) return json({ error: "no live option chain source worked", tried }, 502);
   res.ts = Date.now();
   ctx && ctx.waitUntil(caches.default.put(ck, new Response(JSON.stringify(res), { headers: { "Cache-Control": "public, max-age=10" } })));
+  return json(res);
+}
+
+/* ---------------- /oltp: fast LTP for option contracts (1s cache) ---------------- */
+async function oltp(url, ctx, env) {
+  const ks = (url.searchParams.get("k") || "").split(",").filter(Boolean).slice(0, 120);
+  if (!ks.length || !env || !env.UPSTOX_TOKEN) return json({ error: "k and UPSTOX_TOKEN required" }, 400);
+  const ck = new Request("https://cache.local/oltp/" + ks.join(","));
+  const hit = await caches.default.match(ck);
+  if (hit) return json(await hit.json());
+  const j = await upx("/v3/market-quote/ltp?instrument_key=" + ks.map(encodeURIComponent).join(","), env);
+  const q = {};
+  for (const [name, v] of Object.entries(j.data || {})) q[v.instrument_token || name] = { p: v.last_price, cp: v.cp };
+  const res = { ts: Date.now(), q };
+  ctx && ctx.waitUntil(caches.default.put(ck, new Response(JSON.stringify(res), { headers: { "Cache-Control": "public, max-age=1" } })));
   return json(res);
 }
 
@@ -388,6 +403,7 @@ export default {
         case "/quote": return await quote(url, ctx);
         case "/chart": return await chart(url, ctx);
         case "/options": return await options(url, ctx, env);
+        case "/oltp": return await oltp(url, ctx, env);
         case "/nifty500": return await nifty500(ctx);
         default: return json({ error: "not found" }, 404);
       }
