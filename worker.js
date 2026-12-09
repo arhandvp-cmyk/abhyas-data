@@ -398,7 +398,7 @@ export default {
     try {
       switch (url.pathname) {
         case "/":
-        case "/health": return json({ ok: true, name: "abhyas-data", v: 2, ts: Date.now() });
+        case "/health": return json({ ok: true, name: "abhyas-data", v: 3, oltp: true, ts: Date.now() });
         case "/diag": return json(await diag(ctx, env), 200, true);
         case "/quote": return await quote(url, ctx);
         case "/chart": return await chart(url, ctx);
