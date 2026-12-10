@@ -320,6 +320,51 @@ async function oltp(url, ctx, env) {
   return json(res);
 }
 
+/* ---------------- device approval (KV binding: DEVICES, secret: ADMIN_KEY) ---------------- */
+const DC = new Map();   // per-isolate cache: id -> {s, t}
+const okId = (d) => /^[a-f0-9]{32}$/.test(d || "");
+async function devStatus(env, id) {
+  if (!env.DEVICES || !okId(id)) return "none";
+  const c = DC.get(id);
+  if (c && Date.now() - c.t < 15000) return c.s;
+  const m = await env.DEVICES.getWithMetadata("d:" + id, { cacheTtl: 30 });
+  const s = m.value === null ? "none" : (m.metadata && m.metadata.s) || "pending";
+  DC.set(id, { s, t: Date.now() });
+  return s;
+}
+async function authCheck(url, env) {
+  if (!env.DEVICES) return json({ s: "error" });
+  const id = url.searchParams.get("d");
+  if (!okId(id)) return json({ s: "bad" }, 400);
+  let s = await devStatus(env, id);
+  if (s === "none") {                                   // first visit: register as pending (auto-expires in 7 days)
+    const n = (url.searchParams.get("n") || "").slice(0, 60);
+    await env.DEVICES.put("d:" + id, "1", { metadata: { s: "pending", n, t: Date.now() }, expirationTtl: 604800 });
+    DC.delete(id); s = "pending";
+  }
+  return json({ s });
+}
+async function admin(url, req, env) {
+  if (!env.ADMIN_KEY || req.headers.get("x-admin-key") !== env.ADMIN_KEY) return json({ error: "unauthorized" }, 401);
+  if (!env.DEVICES) return json({ error: "KV not bound" }, 500);
+  if (url.pathname === "/admin/list") {
+    const l = await env.DEVICES.list({ prefix: "d:" });
+    return json({ devices: l.keys.map((k) => ({ id: k.name.slice(2), ...(k.metadata || {}) })) });
+  }
+  if (url.pathname === "/admin/set") {
+    const id = url.searchParams.get("d"), s = url.searchParams.get("s");
+    if (!okId(id)) return json({ error: "bad id" }, 400);
+    if (s === "delete") await env.DEVICES.delete("d:" + id);
+    else if (s === "approved" || s === "blocked") {
+      const m = await env.DEVICES.getWithMetadata("d:" + id);
+      await env.DEVICES.put("d:" + id, "1", { metadata: { ...(m.metadata || {}), s } });   // no TTL: stays
+    } else return json({ error: "bad status" }, 400);
+    DC.delete(id);
+    return json({ ok: true });
+  }
+  return json({ error: "not found" }, 404);
+}
+
 /* ---------------- /nifty500 ---------------- */
 const N500_URLS = [
   "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
@@ -396,7 +441,12 @@ export default {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     const url = new URL(req.url);
     try {
-      switch (url.pathname) {
+      const pth = url.pathname;
+      if (pth === "/auth/check") return await authCheck(url, env);
+      if (pth.startsWith("/admin/")) return await admin(url, req, env);
+      if (pth !== "/" && pth !== "/health" && (await devStatus(env, req.headers.get("x-device"))) !== "approved")
+        return json({ error: "device not approved" }, 403);
+      switch (pth) {
         case "/":
         case "/health": return json({ ok: true, name: "abhyas-data", v: 3, oltp: true, ts: Date.now() });
         case "/diag": return json(await diag(ctx, env), 200, true);
